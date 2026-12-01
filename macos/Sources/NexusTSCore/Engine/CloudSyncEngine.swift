@@ -143,8 +143,12 @@ public enum VaultDeltaConflictResolver {
             mergedClock[actor] = actor == localDeviceId ? maxVal + 1 : maxVal
         }
 
+        let canonicalDocId = (local.isEffectivelyEmptyVault && !remote.isEffectivelyEmptyVault)
+            ? remote.documentId
+            : (!remote.isEffectivelyEmptyVault && local.documentId != remote.documentId ? remote.documentId : local.documentId)
+
         let mergedDoc = NxtsVaultDocument(
-            documentId: local.documentId,
+            documentId: canonicalDocId,
             name: newerRoot.name,
             description: newerRoot.description,
             schemaVersion: max(local.schemaVersion, remote.schemaVersion),
@@ -194,13 +198,31 @@ public struct LiveBookmarkSyncResult: Equatable, Sendable {
 public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
     private let defaults: UserDefaults
     private let syncLock = NSLock()
+    private let backupDirectoryOverride: URL?
     private let bookmarkKey = "com.nexusts.macos.cloud.securityBookmark"
     private let lastShaKey = "com.nexusts.macos.cloud.lastRemoteSha256"
     private let lastRevKey = "com.nexusts.macos.cloud.lastSyncedRevision"
     private let linkedDocIdKey = "com.nexusts.macos.cloud.linkedDocId"
+    private let expectExistingKey = "com.nexusts.macos.cloud.expectExistingRemote"
 
-    public init(defaults: UserDefaults = .standard) {
+    public init(defaults: UserDefaults = .standard, backupDirectoryOverride: URL? = nil) {
         self.defaults = defaults
+        self.backupDirectoryOverride = backupDirectoryOverride
+    }
+
+    public var hasCompletedInitialSync: Bool {
+        !(defaults.string(forKey: lastShaKey) ?? "").isEmpty || defaults.integer(forKey: lastRevKey) > 0
+    }
+
+    public var backupDirectoryURL: URL {
+        if let backupDirectoryOverride {
+            return backupDirectoryOverride
+        }
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return appSupport
+            .appendingPathComponent("NexusTS", isDirectory: true)
+            .appendingPathComponent("cloud_vault_backups", isDirectory: true)
     }
 
     public static func discoverCloudVaultDirectories() -> [(provider: String, url: URL)] {
@@ -274,12 +296,13 @@ public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
         #endif
     }
 
-    public func linkVaultFileURL(_ url: URL) throws {
+    public func linkVaultFileURL(_ url: URL, expectExistingRemote: Bool = false) throws {
         let bookmark = try encodeBookmarkData(for: url)
         defaults.set(bookmark, forKey: bookmarkKey)
         defaults.removeObject(forKey: lastShaKey)
         defaults.removeObject(forKey: lastRevKey)
         defaults.removeObject(forKey: linkedDocIdKey)
+        defaults.set(expectExistingRemote, forKey: expectExistingKey)
     }
 
     public func unlinkVaultFile() {
@@ -287,6 +310,7 @@ public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
         defaults.removeObject(forKey: lastShaKey)
         defaults.removeObject(forKey: lastRevKey)
         defaults.removeObject(forKey: linkedDocIdKey)
+        defaults.removeObject(forKey: expectExistingKey)
     }
 
     public func resolveLinkedURL() -> URL? {
@@ -349,12 +373,33 @@ public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
         defer { if scoped { targetURL.stopAccessingSecurityScopedResource() } }
         #endif
         let fm = FileManager.default
+        let previousBytes: Data? = fm.fileExists(atPath: targetURL.path) ? (try? readCoordinatedCloudBytes(from: targetURL)) : nil
+
+        // Anti-Clobber Safety Guard: NEVER allow reencryptLinkedFile to overwrite an existing non-empty cloud vault
+        // with an untouched empty starter vault (e.g. when entering a passphrase on a fresh Mac before initial pull)!
+        if let prev = previousBytes, !prev.isEmpty,
+           document.isEffectivelyEmptyVault && document.tombstonedObjectIds.isEmpty {
+            if !hasCompletedInitialSync {
+                throw NativeBridgeError.serializationFailed(
+                    "Refused to overwrite existing cloud vault '\(targetURL.lastPathComponent)' with an empty local vault before initial sync."
+                )
+            }
+            for candidateKey in [passphrase, NxtsVaultSerializer.defaultTransparentPassphrase, ""] {
+                if let existingDoc = try? NxtsVaultSerializer.open(sealedData: prev, passphrase: candidateKey),
+                   !existingDoc.isEffectivelyEmptyVault {
+                    throw NativeBridgeError.serializationFailed(
+                        "Refused to overwrite populated cloud vault '\(targetURL.lastPathComponent)' with an empty tombstoneless vault."
+                    )
+                }
+            }
+        }
+
         try fm.createDirectory(
             at: targetURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
         let sealed = try NxtsVaultSerializer.seal(document: document, passphrase: passphrase, kdf: kdf)
-        try writeAtomically(sealed, to: targetURL)
+        try writeAtomically(sealed, to: targetURL, previousRemoteBytes: previousBytes)
         recordSyncState(docId: document.documentId, rev: document.revision, sha256: sha256Hex(sealed))
     }
 
@@ -379,6 +424,8 @@ public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
         let lastSha = defaults.string(forKey: lastShaKey)
         let lastRev = Int64(defaults.integer(forKey: lastRevKey))
         let hadPriorRemoteSync = !(lastSha ?? "").isEmpty || lastRev > 0
+        let expectsExistingRemote = defaults.bool(forKey: expectExistingKey)
+        let mustNotInitializeEmpty = hadPriorRemoteSync || expectsExistingRemote
         let parentDir = targetURL.deletingLastPathComponent()
 
         if !fm.fileExists(atPath: targetURL.path) {
@@ -389,14 +436,14 @@ public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
                     "iCloud Drive is downloading '\(targetURL.lastPathComponent)'. Sync will resume once the file is available offline."
                 )
             }
-            if hadPriorRemoteSync {
+            if mustNotInitializeEmpty {
                 throw NativeBridgeError.serializationFailed(
-                    "Linked cloud vault '\(targetURL.lastPathComponent)' is temporarily unavailable (cloud drive may still be mounting). Sync aborted to protect remote data."
+                    "Linked cloud vault '\(targetURL.lastPathComponent)' is temporarily unavailable (Google Drive / iCloud may still be mounting or downloading). Sync aborted to protect remote data."
                 )
             }
             try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
             let sealed = try NxtsVaultSerializer.seal(document: localDocument, passphrase: passphrase, kdf: kdf)
-            try writeAtomically(sealed, to: targetURL)
+            try writeAtomically(sealed, to: targetURL, previousRemoteBytes: nil)
             recordSyncState(docId: localDocument.documentId, rev: localDocument.revision, sha256: sha256Hex(sealed))
             return LiveBookmarkSyncResult(
                 document: localDocument,
@@ -406,15 +453,15 @@ public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
             )
         }
 
-        let remoteBytes = try Data(contentsOf: targetURL)
+        let remoteBytes = try readCoordinatedCloudBytes(from: targetURL)
         if remoteBytes.isEmpty {
-            if hadPriorRemoteSync {
+            if mustNotInitializeEmpty {
                 throw NativeBridgeError.serializationFailed(
-                    "Linked cloud vault '\(targetURL.lastPathComponent)' returned 0 bytes despite prior sync history. Sync aborted to prevent overwriting remote vault."
+                    "Linked cloud vault '\(targetURL.lastPathComponent)' returned 0 bytes (cloud provider may still be streaming/hydrating the file). Sync aborted to prevent overwriting remote vault."
                 )
             }
             let sealed = try NxtsVaultSerializer.seal(document: localDocument, passphrase: passphrase, kdf: kdf)
-            try writeAtomically(sealed, to: targetURL)
+            try writeAtomically(sealed, to: targetURL, previousRemoteBytes: nil)
             recordSyncState(docId: localDocument.documentId, rev: localDocument.revision, sha256: sha256Hex(sealed))
             return LiveBookmarkSyncResult(
                 document: localDocument,
@@ -425,15 +472,17 @@ public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
         }
 
         let remoteSha = sha256Hex(remoteBytes)
+        let localIsUntouchedEmpty = localIsStarterVault ||
+            (localDocument.isEffectivelyEmptyVault && localDocument.tombstonedObjectIds.isEmpty)
         let linkedDocId = defaults.string(forKey: linkedDocIdKey)
-        let sameKnownDocId = !localIsStarterVault &&
+        let sameKnownDocId = !localIsUntouchedEmpty &&
             !(linkedDocId ?? "").isEmpty &&
             localDocument.documentId == linkedDocId
 
         if sameKnownDocId, remoteSha == lastSha {
             if localDocument.revision > lastRev {
                 let sealed = try NxtsVaultSerializer.seal(document: localDocument, passphrase: passphrase, kdf: kdf)
-                try writeAtomically(sealed, to: targetURL)
+                try writeAtomically(sealed, to: targetURL, previousRemoteBytes: remoteBytes)
                 recordSyncState(docId: localDocument.documentId, rev: localDocument.revision, sha256: sha256Hex(sealed))
                 return LiveBookmarkSyncResult(
                     document: localDocument,
@@ -462,13 +511,60 @@ public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
             }
         }
 
-        // Fresh starter vault linking to an existing Google Drive vault -> adopt remote vault cleanly
-        if localIsStarterVault || (lastSha == nil && localDocument.revision <= 1 && remoteDoc.documentId != localDocument.documentId) {
+        // Universal Anti-Wipe Guard (Initial OR Subsequent Sync):
+        // An untouched/tombstoneless empty local vault MUST NEVER overwrite a non-empty remote vault,
+        // even when both share documentId == "nxts-default-vault" or after multiple local restarts!
+        if localIsUntouchedEmpty && (!hadPriorRemoteSync || !remoteDoc.isEffectivelyEmptyVault) {
             recordSyncState(docId: remoteDoc.documentId, rev: remoteDoc.revision, sha256: remoteSha)
             return LiveBookmarkSyncResult(
                 document: remoteDoc,
                 action: .pulledRemote,
                 conflictCount: 0,
+                syncedFileURL: targetURL
+            )
+        }
+
+        // Initial Link Protection (!hadPriorRemoteSync):
+        // Linking an existing cloud vault on a new Mac MUST NEVER delete existing remote entries via .LOCAL_AHEAD!
+        if !hadPriorRemoteSync {
+            if remoteDoc.isEffectivelyEmptyVault && !localDocument.isEffectivelyEmptyVault {
+                let sealed = try NxtsVaultSerializer.seal(document: localDocument, passphrase: passphrase, kdf: kdf)
+                try writeAtomically(sealed, to: targetURL, previousRemoteBytes: remoteBytes)
+                recordSyncState(docId: localDocument.documentId, rev: localDocument.revision, sha256: sha256Hex(sealed))
+                return LiveBookmarkSyncResult(
+                    document: localDocument,
+                    action: .pushedLocal,
+                    conflictCount: 0,
+                    syncedFileURL: targetURL
+                )
+            }
+            if localDocument == remoteDoc {
+                recordSyncState(docId: remoteDoc.documentId, rev: remoteDoc.revision, sha256: remoteSha)
+                return LiveBookmarkSyncResult(
+                    document: remoteDoc,
+                    action: .pulledRemote,
+                    conflictCount: 0,
+                    syncedFileURL: targetURL
+                )
+            }
+            let merged = VaultDeltaConflictResolver.mergeDocuments(
+                local: localDocument,
+                remote: remoteDoc,
+                localDeviceId: "macos"
+            )
+            var safeMerged = merged.mergedDocument
+            safeMerged.documentId = remoteDoc.documentId
+            let sealed = try NxtsVaultSerializer.seal(
+                document: safeMerged,
+                passphrase: passphrase,
+                kdf: kdf
+            )
+            try writeAtomically(sealed, to: targetURL, previousRemoteBytes: remoteBytes)
+            recordSyncState(docId: safeMerged.documentId, rev: safeMerged.revision, sha256: sha256Hex(sealed))
+            return LiveBookmarkSyncResult(
+                document: safeMerged,
+                action: .deltaMerged,
+                conflictCount: merged.resolvedConflicts.count,
                 syncedFileURL: targetURL
             )
         }
@@ -510,7 +606,7 @@ public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
             )
         case .LOCAL_AHEAD:
             let sealed = try NxtsVaultSerializer.seal(document: localDocument, passphrase: passphrase, kdf: kdf)
-            try writeAtomically(sealed, to: targetURL)
+            try writeAtomically(sealed, to: targetURL, previousRemoteBytes: remoteBytes)
             recordSyncState(docId: localDocument.documentId, rev: localDocument.revision, sha256: sha256Hex(sealed))
             return LiveBookmarkSyncResult(
                 document: localDocument,
@@ -529,7 +625,7 @@ public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
                 passphrase: passphrase,
                 kdf: kdf
             )
-            try writeAtomically(sealed, to: targetURL)
+            try writeAtomically(sealed, to: targetURL, previousRemoteBytes: remoteBytes)
             recordSyncState(
                 docId: outcome.mergedDocument.documentId,
                 rev: outcome.mergedDocument.revision,
@@ -544,8 +640,65 @@ public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
         }
     }
 
-    private func writeAtomically(_ data: Data, to url: URL) throws {
+    private func readCoordinatedCloudBytes(from url: URL) throws -> Data {
         let fm = FileManager.default
+        if fm.isUbiquitousItem(at: url) {
+            try? fm.startDownloadingUbiquitousItem(at: url)
+        }
+        if let direct = try? Data(contentsOf: url), !direct.isEmpty {
+            return direct
+        }
+        var coordinatorError: NSError?
+        var readError: Error?
+        var coordinatedData = Data()
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordinatorError) { coordinatedURL in
+            do {
+                coordinatedData = try Data(contentsOf: coordinatedURL)
+            } catch {
+                readError = error
+            }
+        }
+        if let readError {
+            throw readError
+        }
+        if let coordinatorError {
+            throw coordinatorError
+        }
+        return coordinatedData
+    }
+
+    private func archivePreWriteSafetyBackup(_ previousBytes: Data?, for targetURL: URL) {
+        guard let prev = previousBytes, !prev.isEmpty else { return }
+        let fm = FileManager.default
+        let backupDir = backupDirectoryURL
+        do {
+            try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
+            let rawStem = targetURL.deletingPathExtension().lastPathComponent
+            let safeStem = rawStem.replacingOccurrences(
+                of: "[^a-zA-Z0-9._-]",
+                with: "_",
+                options: .regularExpression
+            )
+            let latestURL = backupDir.appendingPathComponent("\(safeStem)-latest.nxts.bak")
+            let previousURL = backupDir.appendingPathComponent("\(safeStem)-previous.nxts.bak")
+            if fm.fileExists(atPath: latestURL.path),
+               let existingLatest = try? Data(contentsOf: latestURL),
+               existingLatest != prev {
+                try? prev.write(to: previousURL, options: .atomic)
+            }
+            try prev.write(to: latestURL, options: .atomic)
+        } catch {
+            // Best-effort local backup; never fail valid sync writes on backup directory I/O
+        }
+    }
+
+    private func writeAtomically(_ data: Data, to url: URL, previousRemoteBytes: Data? = nil) throws {
+        let fm = FileManager.default
+        let existingBytes = previousRemoteBytes ?? (fm.fileExists(atPath: url.path) ? (try? Data(contentsOf: url)) : nil)
+        if let existingBytes, !existingBytes.isEmpty, existingBytes != data {
+            archivePreWriteSafetyBackup(existingBytes, for: url)
+        }
         let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         try data.write(to: tmp, options: .atomic)
         if fm.fileExists(atPath: url.path) {
@@ -559,6 +712,7 @@ public final class MacCloudBookmarkSyncBridge: @unchecked Sendable {
         defaults.set(docId, forKey: linkedDocIdKey)
         defaults.set(Int(rev), forKey: lastRevKey)
         defaults.set(sha256, forKey: lastShaKey)
+        defaults.set(false, forKey: expectExistingKey)
     }
 
     private func sha256Hex(_ data: Data) -> String {
@@ -622,7 +776,23 @@ public final class GoogleDriveRestSyncEngine: @unchecked Sendable {
 
             let remoteData = try await downloadDriveFile(fileId: existing.id, bearerToken: bearerToken)
             if NxtsVaultSerializer.hasNxtsMagic(remoteData) {
-                let remoteDoc = try NxtsVaultSerializer.open(sealedData: remoteData, passphrase: passphrase)
+                let remoteDoc: NxtsVaultDocument
+                do {
+                    remoteDoc = try NxtsVaultSerializer.open(sealedData: remoteData, passphrase: passphrase)
+                } catch {
+                    if passphrase == NxtsVaultSerializer.defaultTransparentPassphrase,
+                       let fallbackDoc = try? NxtsVaultSerializer.open(sealedData: remoteData, passphrase: "") {
+                        remoteDoc = fallbackDoc
+                    } else {
+                        throw error
+                    }
+                }
+
+                // Never overwrite a populated remote Drive vault with an untouched empty local vault
+                if localDocument.isEffectivelyEmptyVault && localDocument.tombstonedObjectIds.isEmpty && !remoteDoc.isEffectivelyEmptyVault {
+                    return (remoteDoc, .pulledRemote, 0)
+                }
+
                 let rel = VaultDeltaConflictResolver.compareVectorClocks(
                     local: localDocument.vectorClock,
                     remote: remoteDoc.vectorClock

@@ -474,7 +474,11 @@ class MainActivity : AppCompatActivity() {
                 contract = ActivityResultContracts.OpenDocument()
             ) { uri: Uri? ->
                 if (uri != null) {
-                    val linked = safDriveBridge.linkPersistentVaultUri(uri = uri, documentId = null)
+                    val linked = safDriveBridge.linkPersistentVaultUri(
+                        uri = uri,
+                        documentId = null,
+                        expectExistingRemote = true
+                    )
                     workspaceViewModel.updateDriveAccountAndSafState(linkedSafLabel = linked.displayName)
                     lifecycleScope.launch { executeSafDriveSync() }
                 }

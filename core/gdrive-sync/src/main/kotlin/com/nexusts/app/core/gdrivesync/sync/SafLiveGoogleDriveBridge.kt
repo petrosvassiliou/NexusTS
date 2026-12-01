@@ -108,7 +108,8 @@ class SafLiveGoogleDriveBridge(
     fun linkPersistentVaultUri(
         uri: Uri,
         takePersistable: Boolean = true,
-        documentId: String? = null
+        documentId: String? = null,
+        expectExistingRemote: Boolean = false
     ): LinkedSafDriveVault {
         if (takePersistable) {
             runCatching {
@@ -125,6 +126,7 @@ class SafLiveGoogleDriveBridge(
             .putString(KEY_LAST_REMOTE_SHA256, "")
             .putLong(KEY_LAST_SYNCED_EPOCH_MS, 0L)
             .putString(KEY_LAST_SYNCED_DOC_ID, documentId.orEmpty())
+            .putBoolean(KEY_EXPECT_EXISTING_REMOTE, expectExistingRemote)
             .apply()
 
         return LinkedSafDriveVault(
@@ -180,12 +182,14 @@ class SafLiveGoogleDriveBridge(
                 ?: error("No persistent Google Drive .nxts file is linked yet.")
 
             val hadPriorRemoteSync = linked.lastSyncedRemoteSha256.isNotBlank() || linked.lastSyncedRevision > 0L
+            val expectsExistingRemote = prefs.getBoolean(KEY_EXPECT_EXISTING_REMOTE, false)
+            val mustNotInitializeEmpty = hadPriorRemoteSync || expectsExistingRemote
             val remoteBytes = try {
                 byteTransport.readBytes(linked.uriString)
             } catch (fnf: FileNotFoundException) {
-                if (hadPriorRemoteSync) {
+                if (mustNotInitializeEmpty) {
                     throw IOException(
-                        "Linked Google Drive vault '${linked.displayName}' is temporarily unavailable (DriveFS may still be mounting). Sync aborted to protect remote data.",
+                        "Linked Google Drive vault '${linked.displayName}' is temporarily unavailable (DriveFS may still be mounting or downloading). Sync aborted to protect remote data.",
                         fnf
                     )
                 }
@@ -193,11 +197,11 @@ class SafLiveGoogleDriveBridge(
             }
 
             // Case 1: Newly created empty .nxts document in Google Drive
-            // Guard: NEVER treat a 0-byte read as an empty new vault if this URI already has prior sync history!
+            // Guard: NEVER treat a 0-byte read as an empty new vault if this URI already has prior sync history OR was linked as an existing vault!
             if (remoteBytes.isEmpty()) {
-                if (hadPriorRemoteSync) {
+                if (mustNotInitializeEmpty) {
                     throw IOException(
-                        "Linked Google Drive vault '${linked.displayName}' returned 0 bytes despite prior sync history (DriveFS may still be hydrating). Sync aborted to prevent overwriting remote vault."
+                        "Linked Google Drive vault '${linked.displayName}' returned 0 bytes (DriveFS may still be hydrating). Sync aborted to prevent overwriting remote vault."
                     )
                 }
                 val docToSeal = alignLocalClockWithoutExtraRevisionBump(currentDocument, localDeviceId)
@@ -208,10 +212,12 @@ class SafLiveGoogleDriveBridge(
             }
 
             val remoteSha = sha256Hex(remoteBytes)
+            val localIsUntouchedEmpty = localIsUninitializedStarter ||
+                (currentDocument.isEffectivelyEmptyVault && currentDocument.tombstonedObjectIds.isEmpty())
 
             // Case 2: Fast-path when remote file matches last synced hash AND local vault is the active synced document
-            // (Never take this fast-path on a cold-started starter vault — always unseal and pull the real Drive vault!)
-            val sameKnownDocId = !localIsUninitializedStarter &&
+            // (Never take this fast-path on a cold-started or untouched empty starter vault — always unseal and pull the real Drive vault!)
+            val sameKnownDocId = !localIsUntouchedEmpty &&
                 !linked.linkedDocumentId.isNullOrBlank() &&
                 currentDocument.documentId == linked.linkedDocumentId
 
@@ -239,8 +245,11 @@ class SafLiveGoogleDriveBridge(
                 }
             }
 
-            // Cold-start / uninitialized starter guard: never overwrite or pollute an existing remote Drive vault!
-            if (localIsUninitializedStarter || currentDocument.documentId != remoteDoc.documentId) {
+            // Universal Anti-Wipe Guard: an untouched/tombstoneless empty local vault MUST NEVER overwrite a non-empty remote vault,
+            // even if both share documentId == "nxts-default-vault"!
+            if ((localIsUntouchedEmpty && (!hadPriorRemoteSync || !remoteDoc.isEffectivelyEmptyVault)) ||
+                currentDocument.documentId != remoteDoc.documentId
+            ) {
                 recordSyncSuccess(remoteDoc.revision, remoteSha, remoteDoc.documentId)
                 return@withContext SafDriveSyncOutcome.PulledFromDrive(remoteDoc)
             }
@@ -259,11 +268,19 @@ class SafLiveGoogleDriveBridge(
                 }
             }
 
-            // Case 3: Initial link to an existing Google Drive .nxts vault with the same documentId
+            // Case 3: Initial link to an existing Google Drive .nxts vault with the same documentId:
+            // NEVER overwrite a populated remote vault via LOCAL_AHEAD — always merge non-destructively!
             if (linked.lastSyncedRemoteSha256.isBlank()) {
                 if (currentDocument == remoteDoc) {
                     recordSyncSuccess(remoteDoc.revision, remoteSha, remoteDoc.documentId)
                     return@withContext SafDriveSyncOutcome.PulledFromDrive(remoteDoc)
+                }
+                if (remoteDoc.isEffectivelyEmptyVault && !currentDocument.isEffectivelyEmptyVault) {
+                    val docToSeal = alignLocalClockWithoutExtraRevisionBump(currentDocument, localDeviceId)
+                    val sealed = serializer.sealDocument(docToSeal, vaultPassphrase.copyOf())
+                    writeSafBytesWithBackup(linked.uriString, sealed, previousRemoteBytes = remoteBytes, docId = docToSeal.documentId)
+                    recordSyncSuccess(docToSeal.revision, sha256Hex(sealed), docToSeal.documentId)
+                    return@withContext SafDriveSyncOutcome.PushedToDrive(docToSeal, sealed.size)
                 }
                 val relation = VaultDeltaConflictResolver.compareVectorClocks(
                     currentDocument.vectorClock,
@@ -274,14 +291,7 @@ class SafLiveGoogleDriveBridge(
                         recordSyncSuccess(remoteDoc.revision, remoteSha, remoteDoc.documentId)
                         SafDriveSyncOutcome.PulledFromDrive(remoteDoc)
                     }
-                    VectorClockRelation.LOCAL_AHEAD -> {
-                        val docToSeal = alignLocalClockWithoutExtraRevisionBump(currentDocument, localDeviceId)
-                        val sealed = serializer.sealDocument(docToSeal, vaultPassphrase.copyOf())
-                        writeSafBytesWithBackup(linked.uriString, sealed, previousRemoteBytes = remoteBytes, docId = docToSeal.documentId)
-                        recordSyncSuccess(docToSeal.revision, sha256Hex(sealed), docToSeal.documentId)
-                        SafDriveSyncOutcome.PushedToDrive(docToSeal, sealed.size)
-                    }
-                    VectorClockRelation.CONCURRENT_DIVERGENCE -> {
+                    VectorClockRelation.LOCAL_AHEAD, VectorClockRelation.CONCURRENT_DIVERGENCE -> {
                         val merge = VaultDeltaConflictResolver.mergeDocuments(currentDocument, remoteDoc, localDeviceId)
                         val sealed = serializer.sealDocument(merge.mergedDocument, vaultPassphrase.copyOf())
                         writeSafBytesWithBackup(linked.uriString, sealed, previousRemoteBytes = remoteBytes, docId = merge.mergedDocument.documentId)
@@ -387,6 +397,7 @@ class SafLiveGoogleDriveBridge(
             .putLong(KEY_LAST_SYNCED_REV, revision)
             .putString(KEY_LAST_REMOTE_SHA256, remoteSha256)
             .putLong(KEY_LAST_SYNCED_EPOCH_MS, System.currentTimeMillis())
+            .putBoolean(KEY_EXPECT_EXISTING_REMOTE, false)
         if (!documentId.isNullOrBlank()) {
             editor.putString(KEY_LAST_SYNCED_DOC_ID, documentId)
         }
@@ -409,5 +420,6 @@ class SafLiveGoogleDriveBridge(
         private const val KEY_LAST_REMOTE_SHA256 = "last_remote_sha256"
         private const val KEY_LAST_SYNCED_EPOCH_MS = "last_synced_epoch_ms"
         private const val KEY_LAST_SYNCED_DOC_ID = "last_synced_doc_id"
+        private const val KEY_EXPECT_EXISTING_REMOTE = "expect_existing_remote"
     }
 }

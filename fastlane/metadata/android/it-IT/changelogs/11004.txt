@@ -1,0 +1,1 @@
+• NexusTS 1.0.4 Aggiornamento Critico Protezione Dati Cloud Sync: Impedisce ai nuovi Mac, Chromebook o dispositivi Android di sovrascrivere una cassaforte .nxts esistente su Google Drive / iCloud con una cassaforte vuota, protegge i file cloud non ancora scaricati, aggiunge lo sblocco passphrase diretto su macOS e backup automatici .nxts.bak.

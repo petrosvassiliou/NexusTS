@@ -1330,7 +1330,9 @@ public final class WorkspaceStore: ObservableObject {
         ) {
             let sanitized = VaultHierarchySanitizer.sanitizeVaultDocument(opened)
             self.document = sanitized
-            self.isStarterVaultUninitialized = false
+            self.isStarterVaultUninitialized = sanitized.isEffectivelyEmptyVault &&
+                sanitized.tombstonedObjectIds.isEmpty &&
+                sanitized.revision <= 1
             self.hasCustomPassphrase = false
             self.isVaultLocked = false
             if sanitized != opened {
@@ -1533,17 +1535,73 @@ public final class WorkspaceStore: ObservableObject {
         await unlockWithTouchId(isAutoPrompt: true)
     }
 
+    public func unlockLinkedCloudVault(withPassphrase passphrase: String, saveForTouchId: Bool) async {
+        let effective = passphrase.isEmpty
+            ? NxtsVaultSerializer.defaultTransparentPassphrase
+            : passphrase
+        self.activePassphrase = effective
+        self.hasCustomPassphrase = !passphrase.isEmpty
+
+        await syncCloudNow(reportErrors: true)
+
+        if saveForTouchId && !passphrase.isEmpty && cloudBookmarkBridge.hasCompletedInitialSync {
+            UserDefaults.standard.set(false, forKey: Self.touchIdOptOutDefaultsKey)
+            try? MacKeychainAndBiometrics.shared.storePassphraseInKeychain(
+                passphrase,
+                forVaultId: document.documentId
+            )
+        }
+    }
+
     public func configureMasterPassphrase(_ newPassphrase: String, saveForTouchId: Bool) throws {
         let effective = newPassphrase.isEmpty
             ? NxtsVaultSerializer.defaultTransparentPassphrase
             : newPassphrase
+
+        // Safety Check: If a linked cloud vault exists on disk and we either haven't synced with it yet
+        // or the local vault is still an untouched empty starter vault, NEVER overwrite the cloud file!
+        // Instead, unlock & pull the existing cloud vault using `effective` first!
+        if let cloudURL = linkedCloudFileURL ?? cloudBookmarkBridge.resolveLinkedURL(),
+           FileManager.default.fileExists(atPath: cloudURL.path) {
+            let localIsUntouchedEmpty = isStarterVaultUninitialized ||
+                (document.isEffectivelyEmptyVault && document.tombstonedObjectIds.isEmpty)
+            if !cloudBookmarkBridge.hasCompletedInitialSync || localIsUntouchedEmpty {
+                let res = try cloudBookmarkBridge.syncWithLinkedFile(
+                    localDocument: document,
+                    passphrase: effective,
+                    explicitURL: cloudURL,
+                    kdf: .interactiveFast,
+                    localIsStarterVault: localIsUntouchedEmpty
+                )
+                let sanitized = VaultHierarchySanitizer.sanitizeVaultDocument(res.document)
+                self.activePassphrase = effective
+                self.hasCustomPassphrase = !newPassphrase.isEmpty
+                self.document = sanitized
+                self.isStarterVaultUninitialized = false
+                self.linkedCloudFileURL = res.syncedFileURL
+                self.lastCloudSyncDate = Date()
+                self.syncStatusSummary = "Updated from \(res.syncedFileURL.lastPathComponent)"
+                persistLocalVault(triggerCloudSync: false)
+
+                if saveForTouchId && !newPassphrase.isEmpty {
+                    UserDefaults.standard.set(false, forKey: Self.touchIdOptOutDefaultsKey)
+                    try MacKeychainAndBiometrics.shared.storePassphraseInKeychain(
+                        newPassphrase,
+                        forVaultId: sanitized.documentId
+                    )
+                }
+                appendAudit("Cloud Sync", "Unlocked and synchronized existing cloud vault \(res.syncedFileURL.lastPathComponent).")
+                return
+            }
+        }
+
         self.activePassphrase = effective
         self.hasCustomPassphrase = !newPassphrase.isEmpty
         self.document.bumpRevision(actor: "macos")
         persistLocalVault(triggerCloudSync: false)
 
         if let cloudURL = linkedCloudFileURL ?? cloudBookmarkBridge.resolveLinkedURL() {
-            try? cloudBookmarkBridge.reencryptLinkedFile(
+            try cloudBookmarkBridge.reencryptLinkedFile(
                 document: document,
                 passphrase: effective,
                 explicitURL: cloudURL,
@@ -3004,8 +3062,8 @@ public final class WorkspaceStore: ObservableObject {
         appendAudit("Import", "Completed Royal TS import (\(mode.rawValue)): \(summary.importedConnections) connections, \(summary.importedFolders) folders.")
     }
 
-    public func linkCloudVaultURL(_ url: URL) throws {
-        try cloudBookmarkBridge.linkVaultFileURL(url)
+    public func linkCloudVaultURL(_ url: URL, expectExistingRemote: Bool = false) throws {
+        try cloudBookmarkBridge.linkVaultFileURL(url, expectExistingRemote: expectExistingRemote)
         linkedCloudFileURL = url
         autoSyncOnSave = true
         installCloudFileWatcher()

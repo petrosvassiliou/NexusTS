@@ -1,0 +1,1 @@
+• NexusTS 1.0.4 Correctif Critique de Protection Cloud Sync : Empêche tout nouveau Mac, Chromebook ou appareil Android d'écraser un coffre .nxts existant sur Google Drive / iCloud avec un coffre initial vide, protège les fichiers cloud en cours de téléchargement, ajoute le déverrouillage direct par phrase secrète sur macOS et des sauvegardes automatiques .nxts.bak.

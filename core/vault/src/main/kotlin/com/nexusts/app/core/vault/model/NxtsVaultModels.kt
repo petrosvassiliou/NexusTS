@@ -600,4 +600,16 @@ data class NxtsVaultDocument(
     val todoItems: List<VaultTodoItem> = emptyList(),
     val recentConnectionIds: List<String> = emptyList(),
     val tombstonedObjectIds: Set<String> = emptySet()
-)
+) {
+    val isEffectivelyEmptyVault: Boolean
+        get() = folders.isEmpty() &&
+            smartFolders.isEmpty() &&
+            dynamicFolders.isEmpty() &&
+            connections.isEmpty() &&
+            credentials.isEmpty() &&
+            gateways.isEmpty() &&
+            commandTasks.isEmpty() &&
+            keySequenceTasks.isEmpty() &&
+            templates.isEmpty() &&
+            todoItems.isEmpty()
+}

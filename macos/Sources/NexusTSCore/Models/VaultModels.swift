@@ -1761,6 +1761,19 @@ public struct NxtsVaultDocument: Codable, Equatable, Sendable {
         vectorClock[actor] = max(vectorClock[actor] ?? 0, next)
     }
 
+    public var isEffectivelyEmptyVault: Bool {
+        folders.isEmpty &&
+        smartFolders.isEmpty &&
+        dynamicFolders.isEmpty &&
+        connections.isEmpty &&
+        credentials.isEmpty &&
+        gateways.isEmpty &&
+        commandTasks.isEmpty &&
+        keySequenceTasks.isEmpty &&
+        templates.isEmpty &&
+        todoItems.isEmpty
+    }
+
     public static func sampleStarterVault() -> NxtsVaultDocument {
         NxtsVaultDocument(
             documentId: "nxts-default-vault",

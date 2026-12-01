@@ -826,6 +826,19 @@ public struct CloudSyncStudioView: View {
     @EnvironmentObject private var store: WorkspaceStore
     @State private var isPickingExistingCloudFile: Bool = false
     @State private var discoveredCloudFolders: [(provider: String, url: URL)] = []
+    @State private var showPassphraseUnlockEditor: Bool = false
+    @State private var cloudPassphraseInput: String = ""
+    @State private var saveCloudPassphraseForTouchId: Bool = true
+
+    private var needsPassphraseUnlock: Bool {
+        let lower = store.syncStatusSummary.lowercased()
+        return lower.contains("passphrase") ||
+            lower.contains("unlock") ||
+            lower.contains("decrypt") ||
+            lower.contains("authentication") ||
+            lower.contains("auth tag") ||
+            lower.contains("cipher")
+    }
 
     private static let timeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -914,7 +927,63 @@ public struct CloudSyncStudioView: View {
 
                             Text(store.syncStatusSummary)
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(needsPassphraseUnlock ? Color(nsColor: .systemRed) : .secondary)
+
+                            if needsPassphraseUnlock || showPassphraseUnlockEditor {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Label(store.strings.vaultEncryptionSection, systemImage: "key.fill")
+                                        .font(.callout.weight(.semibold))
+
+                                    SecureField("Master Passphrase", text: $cloudPassphraseInput)
+                                        .textFieldStyle(.roundedBorder)
+                                        .onSubmit {
+                                            let pass = cloudPassphraseInput
+                                            guard !pass.isEmpty, !store.isSyncingCloud else { return }
+                                            cloudPassphraseInput = ""
+                                            showPassphraseUnlockEditor = false
+                                            Task {
+                                                await store.unlockLinkedCloudVault(
+                                                    withPassphrase: pass,
+                                                    saveForTouchId: saveCloudPassphraseForTouchId
+                                                )
+                                            }
+                                        }
+
+                                    Toggle(store.strings.touchIdUnlockToggle, isOn: $saveCloudPassphraseForTouchId)
+                                        .font(.caption)
+
+                                    HStack(spacing: 10) {
+                                        Button {
+                                            let pass = cloudPassphraseInput
+                                            guard !pass.isEmpty, !store.isSyncingCloud else { return }
+                                            cloudPassphraseInput = ""
+                                            showPassphraseUnlockEditor = false
+                                            Task {
+                                                await store.unlockLinkedCloudVault(
+                                                    withPassphrase: pass,
+                                                    saveForTouchId: saveCloudPassphraseForTouchId
+                                                )
+                                            }
+                                        } label: {
+                                            Label(store.strings.unlockVault, systemImage: "lock.open.fill")
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .disabled(cloudPassphraseInput.isEmpty || store.isSyncingCloud)
+
+                                        if !needsPassphraseUnlock {
+                                            Button(store.strings.cancelAction) {
+                                                cloudPassphraseInput = ""
+                                                showPassphraseUnlockEditor = false
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(12)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(Color.primary.opacity(0.05))
+                                )
+                            }
 
                             HStack(spacing: 10) {
                                 Button {
@@ -927,6 +996,14 @@ public struct CloudSyncStudioView: View {
                                     isPickingExistingCloudFile = true
                                 } label: {
                                     Label(store.strings.switchVaultFileAction, systemImage: "arrow.left.arrow.right")
+                                }
+
+                                if !needsPassphraseUnlock && !showPassphraseUnlockEditor {
+                                    Button {
+                                        showPassphraseUnlockEditor = true
+                                    } label: {
+                                        Label("Master Passphrase…", systemImage: "key")
+                                    }
                                 }
 
                                 Spacer()
@@ -961,10 +1038,15 @@ public struct CloudSyncStudioView: View {
                                             }
                                             Spacer()
                                             Button(store.strings.syncHereAction) {
-                                                let fileUrl = entry.url.appendingPathComponent("NexusTS-Vault.nxts")
                                                 do {
                                                     try FileManager.default.createDirectory(at: entry.url, withIntermediateDirectories: true)
-                                                    try store.linkCloudVaultURL(fileUrl)
+                                                    if let existingNxts = Self.findExistingNxtsVaultInDirectory(entry.url) {
+                                                        try store.linkCloudVaultURL(existingNxts, expectExistingRemote: true)
+                                                    } else {
+                                                        let fileUrl = entry.url.appendingPathComponent("NexusTS-Vault.nxts")
+                                                        let alreadyExists = FileManager.default.fileExists(atPath: fileUrl.path)
+                                                        try store.linkCloudVaultURL(fileUrl, expectExistingRemote: alreadyExists)
+                                                    }
                                                 } catch {
                                                     store.reportError(error, operationTitle: "Cloud Vault Link Failed")
                                                 }
@@ -1015,7 +1097,7 @@ public struct CloudSyncStudioView: View {
             case .success(let urls):
                 guard let url = urls.first else { return }
                 do {
-                    try store.linkCloudVaultURL(url)
+                    try store.linkCloudVaultURL(url, expectExistingRemote: true)
                 } catch {
                     store.reportError(error, operationTitle: "Cloud Vault Link Failed")
                 }
@@ -1026,6 +1108,24 @@ public struct CloudSyncStudioView: View {
         .onAppear {
             discoveredCloudFolders = MacCloudBookmarkSyncBridge.discoverCloudVaultDirectories()
         }
+    }
+
+    private static func findExistingNxtsVaultInDirectory(_ dirURL: URL) -> URL? {
+        let fm = FileManager.default
+        let preferredNames = ["NexusTS Vault.nxts", "NexusTS-Vault.nxts"]
+        for name in preferredNames {
+            let candidate = dirURL.appendingPathComponent(name)
+            if fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        if let items = try? fm.contentsOfDirectory(at: dirURL, includingPropertiesForKeys: nil) {
+            return items
+                .filter { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension.lowercased() == "nxts" }
+                .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                .first
+        }
+        return nil
     }
 
     private func presentCreateSyncedVaultSavePanel() {
@@ -1042,8 +1142,9 @@ public struct CloudSyncStudioView: View {
             let finalURL = targetURL.pathExtension.lowercased() == "nxts"
                 ? targetURL
                 : targetURL.appendingPathExtension("nxts")
+            let alreadyExists = FileManager.default.fileExists(atPath: finalURL.path)
             do {
-                try store.linkCloudVaultURL(finalURL)
+                try store.linkCloudVaultURL(finalURL, expectExistingRemote: alreadyExists)
             } catch {
                 store.reportError(error, operationTitle: "Cloud Vault Link Failed")
             }

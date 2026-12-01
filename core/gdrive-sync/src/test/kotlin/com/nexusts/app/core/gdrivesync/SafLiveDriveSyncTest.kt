@@ -591,5 +591,53 @@ class SafLiveDriveSyncTest {
         assertEquals(12L, pulledProtected.revision)
         assertEquals("Prod-JumpHost", pulledProtected.connections.single().name)
         assertEquals(writesAfterSeed2, transport.writeCount)
+
+        // Part 3: Linking an existing vault with SAME default documentId ("nxts-default-vault"), localIsUninitializedStarter = false,
+        // and LOCAL_AHEAD vector clock MUST still pull (when local is empty) or union-merge (when local has entries), NEVER wipe!
+        val sharedDefaultIdUri = Uri.parse("content://com.google.android.apps.docs.storage/document/shared-default-id-vault")
+        val remoteDefaultIdVault = NxtsVaultDocument(
+            documentId = "nxts-default-vault",
+            name = "NexusTS Vault",
+            revision = 4L,
+            vectorClock = mapOf("macos" to 4L),
+            connections = listOf(
+                VaultConnection(
+                    id = "conn-existing-1",
+                    name = "Existing-Prod-1",
+                    host = "10.1.0.10",
+                    protocol = VaultProtocolType.SSH,
+                    settings = ProtocolSpecificSettings.Ssh()
+                )
+            )
+        )
+        // Unhydrated 0-byte existing vault with expectExistingRemote = true MUST abort and never overwrite!
+        transport.blobs[sharedDefaultIdUri.toString()] = ByteArray(0)
+        bridge.linkPersistentVaultUri(sharedDefaultIdUri, takePersistable = false, expectExistingRemote = true)
+        val unhydratedAttempt = runCatching {
+            bridge.synchronizeLinkedSafVault(
+                currentDocument = NxtsVaultDocument(documentId = "nxts-default-vault", name = "NexusTS Vault", revision = 9L),
+                vaultPassphrase = customMasterKey.copyOf(),
+                localIsUninitializedStarter = false
+            )
+        }
+        assertTrue(unhydratedAttempt.isFailure)
+
+        // Hydrate real vault and sync from empty tombstoneless "nxts-default-vault" with higher revision & LOCAL_AHEAD clock
+        transport.writeBytes(sharedDefaultIdUri.toString(), fastSerializer.sealDocument(remoteDefaultIdVault, customMasterKey.copyOf()))
+        val writesAfterSeed3 = transport.writeCount
+        val emptySameIdLocal = NxtsVaultDocument(
+            documentId = "nxts-default-vault",
+            name = "NexusTS Vault",
+            revision = 9L,
+            vectorClock = mapOf("macos" to 9L, "Googlebook-OS" to 9L)
+        )
+        val sameIdPull = bridge.synchronizeLinkedSafVault(
+            currentDocument = emptySameIdLocal,
+            vaultPassphrase = customMasterKey.copyOf(),
+            localIsUninitializedStarter = false
+        )
+        assertTrue("Expected PulledFromDrive instead of wiping remote vault, got $sameIdPull", sameIdPull is SafDriveSyncOutcome.PulledFromDrive)
+        assertEquals(1, (sameIdPull as SafDriveSyncOutcome.PulledFromDrive).remoteDocument.connections.size)
+        assertEquals(writesAfterSeed3, transport.writeCount)
     }
 }

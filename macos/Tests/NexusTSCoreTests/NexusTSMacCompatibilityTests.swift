@@ -1744,6 +1744,122 @@ final class NexusTSMacCompatibilityTests: XCTestCase {
         XCTAssertEqual(recovered.document.documentId, "doc-prod-mac-101")
         XCTAssertEqual(recovered.document.connections.count, 1)
     }
+
+    func testNewMacBookLinkingExistingDefaultIdVaultNeverWipesRemoteEntries() throws {
+        let suiteName = "com.nexusts.tests.newmacguard.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nexusts-newmacguard-\(UUID().uuidString)", isDirectory: true)
+        let backupDir = tempDir.appendingPathComponent("backups", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let driveVaultURL = tempDir.appendingPathComponent("NexusTS Vault.nxts")
+        let bridge = MacCloudBookmarkSyncBridge(defaults: defaults, backupDirectoryOverride: backupDir)
+        let fastKdf = Argon2KdfConfiguration(memoryKiB: 8192, iterations: 1, parallelism: 1)
+        let customPassphrase = "MyVault#MasterKey!2026"
+
+        // Existing populated vault on Google Drive sharing default documentId == "nxts-default-vault"
+        var existingDriveVault = NxtsVaultDocument(
+            documentId: "nxts-default-vault",
+            name: "NexusTS Vault",
+            revision: 3,
+            vectorClock: ["googlebook": 3],
+            folders: [VaultFolder(id: "fld-corp", name: "Corporate Servers")],
+            connections: [
+                VaultConnection(id: "conn-dc1", parentFolderId: "fld-corp", name: "DC01", host: "10.10.0.10", protocolType: .RDP),
+                VaultConnection(id: "conn-ssh1", parentFolderId: "fld-corp", name: "Core-SSH", host: "10.10.0.20", protocolType: .SSH)
+            ],
+            credentials: [VaultCredential(id: "cred-admin", name: "Domain Admin", username: "administrator", secretPassword: "secret")]
+        )
+        let originalCiphertext = try NxtsVaultSerializer.seal(
+            document: existingDriveVault,
+            passphrase: customPassphrase,
+            kdf: fastKdf
+        )
+
+        // 1. Linking an existing vault while FileProvider has not hydrated it yet (0 bytes) MUST abort and NEVER overwrite!
+        try Data().write(to: driveVaultURL)
+        try bridge.linkVaultFileURL(driveVaultURL, expectExistingRemote: true)
+        var secondLaunchEmptyMacVault = NxtsVaultDocument.sampleStarterVault()
+        secondLaunchEmptyMacVault.revision = 5
+        secondLaunchEmptyMacVault.vectorClock = ["macos": 5, "googlebook": 5] // Even if LOCAL_AHEAD!
+
+        XCTAssertThrowsError(
+            try bridge.syncWithLinkedFile(
+                localDocument: secondLaunchEmptyMacVault,
+                passphrase: customPassphrase,
+                explicitURL: driveVaultURL,
+                kdf: fastKdf,
+                localIsStarterVault: false
+            )
+        )
+        XCTAssertEqual(try Data(contentsOf: driveVaultURL).count, 0)
+
+        // 2. Hydrate real vault on disk. Calling reencryptLinkedFile with an empty starter vault MUST refuse to clobber!
+        try originalCiphertext.write(to: driveVaultURL)
+        XCTAssertThrowsError(
+            try bridge.reencryptLinkedFile(
+                document: secondLaunchEmptyMacVault,
+                passphrase: customPassphrase,
+                explicitURL: driveVaultURL,
+                kdf: fastKdf
+            )
+        )
+        XCTAssertEqual(try Data(contentsOf: driveVaultURL), originalCiphertext)
+
+        // 3. Linking & syncing on 2nd launch (localIsStarterVault == false, identical "nxts-default-vault" ID, LOCAL_AHEAD clock)
+        // MUST pull all 2 connections, 1 folder, 1 credential and NEVER overwrite the remote file!
+        let pullRes = try bridge.syncWithLinkedFile(
+            localDocument: secondLaunchEmptyMacVault,
+            passphrase: customPassphrase,
+            explicitURL: driveVaultURL,
+            kdf: fastKdf,
+            localIsStarterVault: false
+        )
+        XCTAssertEqual(pullRes.action, .pulledRemote)
+        XCTAssertEqual(pullRes.document.connections.count, 2)
+        XCTAssertEqual(pullRes.document.folders.count, 1)
+        XCTAssertEqual(pullRes.document.credentials.count, 1)
+        XCTAssertEqual(try Data(contentsOf: driveVaultURL), originalCiphertext)
+
+        // 4. Initial link from a Mac that ALREADY has 1 local connection (LOCAL_AHEAD clock) MUST union-merge (never wipe remote!)
+        // AND archive a pre-write .nxts.bak backup of originalCiphertext!
+        let suite2 = "com.nexusts.tests.newmacmerge.\(UUID().uuidString)"
+        let defaults2 = UserDefaults(suiteName: suite2)!
+        defer { defaults2.removePersistentDomain(forName: suite2) }
+        let bridge2 = MacCloudBookmarkSyncBridge(defaults: defaults2, backupDirectoryOverride: backupDir)
+        try bridge2.linkVaultFileURL(driveVaultURL, expectExistingRemote: true)
+
+        var macWithOneLocalEntry = NxtsVaultDocument(
+            documentId: "nxts-default-vault",
+            name: "NexusTS Vault",
+            revision: 10,
+            vectorClock: ["macos": 10, "googlebook": 10], // Strictly LOCAL_AHEAD of remote!
+            connections: [
+                VaultConnection(id: "conn-mac-local", name: "MacBook-Lab", host: "192.168.1.50", protocolType: .SSH)
+            ]
+        )
+        let mergeRes = try bridge2.syncWithLinkedFile(
+            localDocument: macWithOneLocalEntry,
+            passphrase: customPassphrase,
+            explicitURL: driveVaultURL,
+            kdf: fastKdf,
+            localIsStarterVault: false
+        )
+        XCTAssertEqual(mergeRes.action, .deltaMerged)
+        XCTAssertEqual(Set(mergeRes.document.connections.map(\.id)), Set(["conn-dc1", "conn-ssh1", "conn-mac-local"]))
+        XCTAssertEqual(mergeRes.document.folders.count, 1)
+        XCTAssertEqual(mergeRes.document.credentials.count, 1)
+
+        let backupFile = backupDir.appendingPathComponent("NexusTS_Vault-latest.nxts.bak")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backupFile.path))
+        XCTAssertEqual(try Data(contentsOf: backupFile), originalCiphertext)
+        _ = existingDriveVault
+        _ = macWithOneLocalEntry
+    }
 }
 
 private extension String {
